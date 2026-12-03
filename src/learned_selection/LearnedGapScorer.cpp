@@ -13,7 +13,10 @@ namespace dynamic_gap
     namespace
     {
         const std::string FORMAT = "dynamic_gap_gap_scorer";
-        const int FORMAT_VERSION = 2;  // 2: the scene; version 1 exports still load
+        // 3: relative velocities in the scene links, no edge_vel_known, the STOP option.
+        // Older exports (version 1: no scene, 2: the old scene and candidate list) are refused:
+        // their feature lists differ from the planner's.
+        const int FORMAT_VERSION = 3;
         // DynamicGap's Q_f in every recorded session (il_model.Q_F)
         const double Q_F = 0.05;
 
@@ -92,7 +95,7 @@ namespace dynamic_gap
             "right_model_x", "right_model_y", "right_model_vx", "right_model_vy",
             "terminal_x", "terminal_y",
             "cost_infinite",
-            "left_gvx", "left_gvy", "right_gvx", "right_gvy", "edge_vel_known"};
+            "left_gvx", "left_gvy", "right_gvx", "right_gvy"};
         return names;
     }
 
@@ -106,7 +109,8 @@ namespace dynamic_gap
     const std::vector<std::string> & LearnedGapScorer::sceneFeatures()
     {
         static const std::vector<std::string> names = {
-            "is_obstacle", "a_x", "a_y", "a_gvx", "a_gvy", "b_x", "b_y", "b_gvx", "b_gvy"};
+            "is_obstacle", "a_x", "a_y", "a_gvx", "a_gvy", "b_x", "b_y", "b_gvx", "b_gvy",
+            "a_rvx", "a_rvy", "b_rvx", "b_rvy"};
         return names;
     }
 
@@ -213,6 +217,7 @@ namespace dynamic_gap
             scene_ = network_ && root["scene"] && root["scene"].as<bool>();
             if (scene_ && root["scene_features"].as<std::vector<std::string>>() != sceneFeatures())
                 throw std::runtime_error("scene feature list differs from the planner's");
+            stop_ = network_ && root["stop"] && root["stop"].as<bool>();
             edgeMatchRays_ = root["edge_match_rays"] ? root["edge_match_rays"].as<int>() : 3;
 
             const YAML::Node tensors = root["tensors"];
@@ -243,6 +248,7 @@ namespace dynamic_gap
             };
 
             candEnc_.clear(); ctxEnc_.clear(); head_.clear(); ff_.clear(); sceneEnc_.clear(); sceneFf_.clear();
+            stopHead_.clear();
             if (network_)
             {
                 candEnc_ = loadMlp("cand_enc", candIdx_.size());
@@ -294,6 +300,13 @@ namespace dynamic_gap
                 head_ = loadMlp("head", 2 * hidden);
                 if (head_.back().weight.rows() != 1)
                     throw std::runtime_error("score head does not return one value");
+                if (stop_)
+                {
+                    // STOP is scored from the context encoding alone (il_model.GapScorer.stop_head)
+                    stopHead_ = loadMlp("stop_head", hidden);
+                    if (stopHead_.back().weight.rows() != 1)
+                        throw std::runtime_error("STOP head does not return one value");
+                }
             }
         } catch (const std::exception & e)
         {
@@ -334,8 +347,8 @@ namespace dynamic_gap
                 terminalY = -s * dx + c * dy;
             }
             // ground velocities of the scene edges the gap points are
+            // unknown velocity is 0 (il_model: no flag)
             double gv[4] = {0.0, 0.0, 0.0, 0.0};
-            bool known = true;
             const int sides[2] = {edgeAt(sample.edges, cand.left_scan_idx), edgeAt(sample.edges, cand.right_scan_idx)};
             for (int side = 0; side < 2; side++)
             {
@@ -344,8 +357,7 @@ namespace dynamic_gap
                 {
                     gv[2 * side] = vx;
                     gv[2 * side + 1] = vy;
-                } else
-                    known = false;
+                }
             }
             const double row[] = {
                 lx, ly, rx, ry, std::hypot(lx - rx, ly - ry),
@@ -354,7 +366,7 @@ namespace dynamic_gap
                 cand.right_model_pos.x, cand.right_model_pos.y, cand.right_model_vel.x, cand.right_model_vel.y,
                 terminalX, terminalY,
                 std::isinf(cand.dg_cost) ? 1.0 : 0.0,
-                gv[0], gv[1], gv[2], gv[3], known ? 1.0 : 0.0};
+                gv[0], gv[1], gv[2], gv[3]};
             for (int k = 0; k < in.cand.cols(); k++)
                 in.cand(i, k) = float(finiteOr0(row[k]));
 
@@ -389,7 +401,8 @@ namespace dynamic_gap
         const std::vector<manual_gap_msgs::ManualGapEdge> & edges = sample.edges;
         const int nEdges = edges.size();
         std::vector<std::vector<double>> links;
-        auto state = [&](const int & i, std::vector<double> & link)
+        // one endpoint: position and ground velocity (unknown: 0)
+        auto position = [&](const int & i, std::vector<double> & link)
         {
             double vx = 0.0, vy = 0.0;
             groundVelocity(edges[i], sample.robot_vel, vx, vy);
@@ -398,6 +411,13 @@ namespace dynamic_gap
             link.push_back(vx);
             link.push_back(vy);
         };
+        // one endpoint: the estimator's velocity relative to the robot (unknown: 0)
+        auto relative = [&](const int & i, std::vector<double> & link)
+        {
+            const bool known = std::isfinite(edges[i].model_vel.x) && std::isfinite(edges[i].model_vel.y);
+            link.push_back(known ? double(edges[i].model_vel.x) : 0.0);
+            link.push_back(known ? double(edges[i].model_vel.y) : 0.0);
+        };
         for (int i = 0; i < nEdges; i++)
         {
             const bool gapLink = (i % 2 == 0);
@@ -405,8 +425,10 @@ namespace dynamic_gap
             if (other < 0 || other >= nEdges)
                 continue;
             std::vector<double> link = {gapLink ? 0.0 : 1.0};
-            state(i, link);
-            state(other, link);
+            position(i, link);
+            position(other, link);
+            relative(i, link);
+            relative(other, link);
             links.push_back(link);
         }
         in.scene = Eigen::MatrixXf::Zero(links.size(), sceneFeatures().size());
@@ -469,9 +491,11 @@ namespace dynamic_gap
         return out + runMlp(ff_, norm2_(out));
     }
 
-    Eigen::VectorXf LearnedGapScorer::score(const GapScorerInput & input) const
+    Eigen::VectorXf LearnedGapScorer::score(const GapScorerInput & input, float * stopScore) const
     {
         const int n = input.cand.rows();
+        if (stopScore)
+            *stopScore = std::numeric_limits<float>::quiet_NaN();
         if (!loaded_ || n == 0)
             return Eigen::VectorXf::Zero(n);
 
@@ -482,6 +506,17 @@ namespace dynamic_gap
                 options.push_back(i);
         const int m = options.size();
         Eigen::VectorXf scores = Eigen::VectorXf::Constant(n, maskedScore_);
+        // STOP is scored from the context alone, so it has a score even with no candidate option
+        if (stop_ && stopScore)
+        {
+            Eigen::MatrixXf ctx(1, ctxIdx_.size());
+            for (size_t k = 0; k < ctxIdx_.size(); k++)
+            {
+                const int f = ctxIdx_[k];
+                ctx(0, k) = (input.ctx(f) - ctxMean_(f)) / ctxStd_(f);
+            }
+            *stopScore = runMlp(stopHead_, runMlp(ctxEnc_, ctx))(0, 0);
+        }
         if (m == 0)
             return scores;
 
@@ -507,7 +542,8 @@ namespace dynamic_gap
             }
 
             Eigen::MatrixXf e = runMlp(candEnc_, cand);
-            const Eigen::RowVectorXf c = runMlp(ctxEnc_, ctx).row(0);
+            const Eigen::MatrixXf ctxEnc = runMlp(ctxEnc_, ctx);
+            const Eigen::RowVectorXf c = ctxEnc.row(0);
             // context goes in with every candidate, each reads the scene, then they see each other
             if (scene_ || attention_)
                 e = e.rowwise() + c;
@@ -532,10 +568,16 @@ namespace dynamic_gap
 
     int LearnedGapScorer::choose(const manual_gap_msgs::ManualGapSample & sample,
                                  const std::vector<bool> & allowed,
-                                 Eigen::VectorXf & scores) const
+                                 Eigen::VectorXf & scores,
+                                 bool * stop, float * stopScore) const
     {
         const GapScorerInput input = featurize(sample);
-        scores = score(input);
+        float stopValue = std::numeric_limits<float>::quiet_NaN();
+        scores = score(input, &stopValue);
+        if (stop)
+            *stop = false;
+        if (stopScore)
+            *stopScore = stopValue;
         if (!loaded_)
             return -1;
 
@@ -548,6 +590,14 @@ namespace dynamic_gap
                 return -1;
             if (best < 0 || scores(i) > scores(best))
                 best = i;
+        }
+        // STOP is the last option, as in il_model: it wins only with a strictly higher score
+        // (argmax takes the first of equals). With no candidate at all there is nothing to stop from.
+        if (best >= 0 && stop_ && std::isfinite(stopValue) && stopValue > scores(best))
+        {
+            if (stop)
+                *stop = true;
+            return -1;
         }
         return best;
     }

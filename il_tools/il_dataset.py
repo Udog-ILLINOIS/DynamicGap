@@ -47,6 +47,24 @@ def tie_margin(sample):
     return dists[1] - dists[0] if len(dists) > 1 else math.inf
 
 
+def is_stop_tick(sample):
+    """A tick where the operator had a live cursor and selected nothing: the planner stood
+    still. Not a usable gap label (il_bags.is_usable_label); a STOP label in the dataset."""
+    return (sample.source == il_bags.SOURCE_NONE and sample.cursor_live and not sample.in_reset_window
+            and sample.selected_idx < 0 and sample.status == il_bags.STATUS_PLANNED)
+
+
+def edge_motion(edge, robot_vel):
+    """Both scene frames stored with an edge: rel_vel (the estimator's velocity, relative to the
+    robot) and ground_vel (plus the robot's velocity). None when the estimator gave no velocity.
+    Closing speed is not stored (noted for a later test)."""
+    vx, vy = edge["model_vel"]
+    ok = math.isfinite(vx) and math.isfinite(vy)
+    edge["rel_vel"] = [vx, vy] if ok else None
+    edge["ground_vel"] = [vx + robot_vel[0], vy + robot_vel[1]] if ok else None
+    return edge
+
+
 def passes_thresholds(sample, opts):
     c = sample.candidates[sample.selected_idx]
     return (c.cursor_dist <= opts["max_cursor_dist"]
@@ -148,7 +166,8 @@ def example(session, obs, label_tick, label_idx, followed=None):
         "local_waypoint": [obs.local_waypoint_robot_frame.x, obs.local_waypoint_robot_frame.y],
         "candidates": [candidate_features(c, obs.robot_pose_odom, followed) for c in obs.candidates],
         # every edge of the scene (schema 4); empty before
-        "edges": [edge_features(e) for e in getattr(obs, "edges", [])],
+        "edges": [edge_motion(edge_features(e), [obs.robot_vel.linear.x, obs.robot_vel.linear.y])
+                  for e in getattr(obs, "edges", [])],
         "schema_version": obs.schema_version,
         # DynamicGap's own pick (position in candidates); None before schema 2
         "dg_pick": getattr(obs, "dg_pick_idx", None),
@@ -181,8 +200,8 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
     episodes (ids, or {id: (from_tick, to_tick)} as load_set gives) only those are used, and
     they are kept even if they collided; ticks before an episode's from_tick and label
     ticks after its to_tick are cut."""
-    counts = {"usable": 0, "not_in_set": 0, "cut": 0, "threshold": 0, "collision_episode": 0, "no_obs_tick": 0,
-              "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0}
+    counts = {"usable": 0, "stop_ticks": 0, "not_in_set": 0, "cut": 0, "threshold": 0, "collision_episode": 0,
+              "no_obs_tick": 0, "obs_too_old": 0, "obs_invalid": 0, "identity_lost": 0, "duplicate": 0, "kept": 0}
     cuts = episodes if isinstance(episodes, dict) else {}
     by_episode = {}
     for s in samples:
@@ -193,9 +212,11 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
     for episode, ticks in sorted(by_episode.items()):
         collided = outcomes.get(episode, {}).get("collision", False)
         for i, tick in enumerate(ticks):
-            if not il_bags.is_usable_label(tick):
+            stop = is_stop_tick(tick)
+            if not (stop or il_bags.is_usable_label(tick)):
                 continue
             counts["usable"] += 1
+            counts["stop_ticks"] += stop
             if episodes is not None and episode not in episodes:
                 counts["not_in_set"] += 1
                 continue
@@ -204,7 +225,7 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
                     (to_tick is not None and tick.tick_seq > to_tick):
                 counts["cut"] += 1
                 continue
-            if not passes_thresholds(tick, opts):
+            if not stop and not passes_thresholds(tick, opts):
                 counts["threshold"] += 1
                 continue
             if collided and opts["drop_collision_episodes"] and episodes is None:
@@ -227,7 +248,10 @@ def build_examples(session, samples, outcomes, opts, episodes=None):
                 counts["obs_invalid"] += 1
                 continue
             target = il_bags.selected_identity(tick)
-            if j == i:
+            if stop:
+                # STOP (label -1) needs a feasible gap in the observation it is scored on
+                matches = [-1] if any(c.feasible for c in obs.candidates) else []
+            elif j == i:
                 # no lag: the label is the recorded choice, also for a gap without identity
                 matches = [tick.selected_idx]
             else:

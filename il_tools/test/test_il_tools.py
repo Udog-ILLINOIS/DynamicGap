@@ -408,9 +408,36 @@ class DatasetTest(SessionTestCase):
         samples[4] = sample(4, 0.4, 0, select=False)
         self.write(samples)
         _, counts = self.build(max_cursor_dist=0.5)
-        self.assertEqual(counts["usable"], 37)
+        # the no-selection tick is a STOP tick (live cursor, nothing selected): usable, and not
+        # subject to the thresholds (there is no selected gap to measure them on)
+        self.assertEqual(counts["stop_ticks"], 1)
+        self.assertEqual(counts["usable"], 38)
         # episode 0 cursor is 1 m from both terminals; episode 1 is 0.2 m from its pick
         self.assertEqual(counts["threshold"], 17)
+
+    def test_stop_example_and_scene_frames(self):
+        samples = self.good_samples()
+        samples[4] = sample(4, 0.4, 0, select=False)  # operator selected nothing: STOP
+        from manual_gap_msgs.msg import ManualGapEdge
+        for s in samples:  # one gap: right point (edge 0) and left point (edge 1), linked to each other
+            edges = []
+            for k, (gap_nb, obs_nb, vx) in enumerate(((1, 1, 0.5), (0, 0, -0.25))):
+                e = ManualGapEdge()
+                e.scan_idx, e.range, e.theta = 10 + 20 * k, 3.0, 0.2 * (-1) ** k
+                e.model_vel.x, e.model_vel.y = vx, 0.0
+                e.gap_neighbor, e.obstacle_neighbor = gap_nb, obs_nb
+                edges.append(e)
+            s.edges = edges
+        self.write(samples)
+        examples, counts = self.build()
+        stops = [ex for ex in examples if ex["label"] < 0]
+        self.assertEqual((len(stops), counts["stop_ticks"]), (1, 1))
+        # each stored edge carries both frames; ground = relative + robot velocity
+        for e in examples[0]["edges"]:
+            self.assertEqual(len(e["ground_vel"]), 2)
+            self.assertEqual(len(e["rel_vel"]), 2)
+            self.assertAlmostEqual(e["ground_vel"][0], e["rel_vel"][0] + examples[0]["robot_vel"][0], 5)
+        self.assertNotIn("closing_speed", examples[0]["edges"][0])  # not stored (noted for later)
 
     def test_collision_episodes_dropped_or_kept(self):
         samples = self.good_samples()

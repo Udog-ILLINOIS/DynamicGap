@@ -1383,10 +1383,18 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
         // the operator's options, infinite DynamicGap cost included: the operator
         // chooses those gaps too, and the model is trained on that
         Eigen::VectorXf scores;
-        int selectedIdx = learnedGapScorer_.choose(sample, {}, scores);
+        bool stop = false;
+        int selectedIdx = learnedGapScorer_.choose(sample, {}, scores, &stop);
         for (int i = 0; i < scores.size(); i++)
             sample.candidates[i].model_score = sample.candidates[i].feasible && sample.candidates[i].shown
                                                ? scores(i) : std::numeric_limits<float>::quiet_NaN();
+
+        // STOP: the model chose to stand still (the operator's "no gap" choice); not an error
+        if (stop)
+        {
+            clearFollowedGap();
+            return -1;
+        }
 
         if (selectedIdx < 0)
         {

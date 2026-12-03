@@ -75,7 +75,7 @@ def relabel(ex, key):
 
 def batch_of(examples):
     items = [il_model.featurize(ex) for ex in examples]
-    return items, il_model.collate(items)
+    return items, il_model.collate(items, with_dg=True)
 
 
 def fit(model, batch, steps=300, lr=0.01):
@@ -158,11 +158,61 @@ class FeaturesTest(unittest.TestCase):
         # the candidate's points carry their edges' ground velocities
         col = il_model.CANDIDATE_FEATURES.index("left_gvx")
         self.assertAlmostEqual(float(f["cand"][0, col]), ex["edges"][1]["model_vel"][0] + ex["robot_vel"][0], 5)
-        self.assertEqual(float(f["cand"][0, il_model.CANDIDATE_FEATURES.index("edge_vel_known")]), 1.0)
-        # before schema 4: no scene, velocities unknown
+        # the scene carries both frames: the first link's a-endpoint has edge 0's relative velocity
+        a_rv = [il_model.SCENE_FEATURES.index(k) for k in ("a_rvx", "a_rvy")]
+        for i, v in zip(a_rv, ex["edges"][0]["model_vel"]):
+            self.assertAlmostEqual(float(f["scene"][0, i]), v, 5)  # float32 storage
+        # before schema 4: no scene
         f = il_model.featurize(example(random.Random(0), n=3))
         self.assertEqual(f["scene"].shape, (0, len(il_model.SCENE_FEATURES)))
-        self.assertEqual(float(f["cand"][0, il_model.CANDIDATE_FEATURES.index("edge_vel_known")]), 0.0)
+        self.assertNotIn("edge_vel_known", il_model.CANDIDATE_FEATURES)
+
+    def test_unknown_velocity_is_zero(self):
+        # an edge with no estimate: ground and relative velocity are both 0 in its scene links
+        ex = with_scene(random.Random(0), example(random.Random(0), n=2))
+        ex["edges"][0]["model_vel"] = [float("nan"), float("nan")]
+        f = il_model.featurize(ex)
+        a = [il_model.SCENE_FEATURES.index(k) for k in ("a_gvx", "a_gvy", "a_rvx", "a_rvy")]
+        self.assertEqual([float(f["scene"][0, i]) for i in a], [0.0, 0.0, 0.0, 0.0])
+
+    def test_stop_example(self):
+        # label -1 is STOP: no candidate is the label, the mask is the feasible gaps
+        ex = example(random.Random(0), n=4, label=-1)
+        ex["candidates"][3]["feasible"] = False
+        out = il_model.options_only(ex)
+        self.assertEqual(out["label"], -1)
+        self.assertEqual(len(out["candidates"]), 3)
+        f = il_model.featurize(out)
+        self.assertEqual(f["mask"].tolist(), [True, True, True])
+        self.assertEqual(il_model.collate([f])["label"].tolist(), [3])  # STOP sits after 3 gaps
+
+    def test_stop_slot_position_with_padding(self):
+        # two ticks with 2 and 4 feasible gaps (example() makes the last candidate infeasible):
+        # STOP is at index 2 of the first and 4 of the second
+        rng = random.Random(1)
+        short = il_model.options_only(dict(example(rng, n=3, label=-1)))
+        long_ = il_model.options_only(dict(example(rng, n=5, label=-1)))
+        items = [il_model.featurize(short), il_model.featurize(long_)]
+        batch = il_model.collate(items)
+        # STOP is the last column of the padded row (4 candidates -> column 4) for both ticks
+        self.assertEqual(batch["label"].tolist(), [4, 4])
+        torch.manual_seed(0)
+        model = il_model.GapScorer(il_model.normalizer(items), hidden=8, network=True, residual=False,
+                                   attention=True, dropout=0.0, scene=False, stop=True)
+        s = il_model.scores(model.eval(), batch)
+        self.assertEqual(tuple(s.shape), (2, 5))  # padded candidates + STOP
+        self.assertLess(float(s[0, 2]), -1e8)     # first tick has 2 gaps: slots 2 and 3 are padding
+        self.assertLess(float(s[0, 3]), -1e8)
+        self.assertGreater(float(s[0, 4]), -1e8)  # STOP is a real option in every tick
+        self.assertGreater(float(s[1, 4]), -1e8)
+        # the STOP score comes from the context only (zero-initialised head: exactly 0 at start)
+        self.assertAlmostEqual(float(s[0, 4]), 0.0, 5)
+
+    def test_collate_without_dg(self):
+        items, _ = batch_of([example(random.Random(0), n=3, label=0)])
+        batch = il_model.collate(items, with_dg=False)  # residual off: no DynamicGap inputs
+        self.assertNotIn("dg", batch)
+        self.assertNotIn("dg_avail", batch)
 
     def test_cost_infinite(self):
         ex = example(random.Random(0), n=3, label=0)
@@ -215,14 +265,19 @@ class ScorerTest(unittest.TestCase):
     def test_padding_and_order_do_not_matter(self):
         model = il_model.GapScorer(self.norm).eval()
         fit(model, self.batch, steps=20)  # move the head off zero
+        n = len(self.items[0]["mask"])
         alone = il_model.scores(model, il_model.collate(self.items[:1]))[0]
-        padded = il_model.scores(model, self.batch)[0, :alone.shape[0]]
-        self.assertTrue(torch.allclose(alone, padded, atol=1e-5))
+        padded = il_model.scores(model, self.batch)[0]
+        self.assertTrue(torch.allclose(alone[:n], padded[:n], atol=1e-5))
+        if model.stop:  # STOP is the last column in both
+            self.assertTrue(torch.allclose(alone[-1:], padded[-1:], atol=1e-5))
         ex = self.examples[0]
         perm = list(reversed(range(len(ex["candidates"]))))
         flipped = dict(ex, candidates=[ex["candidates"][i] for i in perm], label=perm.index(ex["label"]))
         s = il_model.scores(model, il_model.collate([il_model.featurize(flipped)]))[0]
-        self.assertTrue(torch.allclose(s, alone[perm], atol=1e-5))
+        self.assertTrue(torch.allclose(s[:n], alone[:n][perm], atol=1e-5))
+        if model.stop:
+            self.assertTrue(torch.allclose(s[-1:], alone[-1:], atol=1e-5))
 
     def test_network_starts_as_linear_model(self):
         linear = il_model.GapScorer(self.norm, network=False).eval()
@@ -350,8 +405,13 @@ class TrainTest(unittest.TestCase):
                 self.assertTrue(torch.allclose(il_model.scores(model.eval(), batch), il_model.scores(loaded, batch),
                                                atol=1e-5))
             # a tick's scores do not depend on the other ticks' scene sizes (padding)
-            alone = il_model.scores(model, il_model.collate([il_model.featurize(splits[1][0])]))[0]
-            self.assertTrue(torch.allclose(alone, il_model.scores(model, batch)[0, :len(alone)], atol=1e-5))
+            first = il_model.featurize(splits[1][0])
+            n = len(first["mask"])
+            alone = il_model.scores(model, il_model.collate([first]))[0]
+            padded = il_model.scores(model, batch)[0]
+            self.assertTrue(torch.allclose(alone[:n], padded[:n], atol=1e-5))
+            if model.stop:
+                self.assertTrue(torch.allclose(alone[-1:], padded[-1:], atol=1e-5))
         finally:
             shutil.rmtree(out)
 

@@ -53,10 +53,12 @@ CANDIDATE_FEATURES = (
     # new features go last: a model trained on a shorter list still runs
     + ["cost_infinite"]
     # velocity over the ground of the scene edges the gap points are (schema 4)
-    + ["left_gvx", "left_gvy", "right_gvx", "right_gvy", "edge_vel_known"])
+    + ["left_gvx", "left_gvy", "right_gvx", "right_gvy"])
 CONTEXT_FEATURES = ["vel_x", "vel_y", "vel_yaw", "goal_x", "goal_y", "waypoint_x", "waypoint_y"]
-# one scene link: obstacle (1) or gap (0), its two edges' positions and ground velocities
-SCENE_FEATURES = ["is_obstacle", "a_x", "a_y", "a_gvx", "a_gvy", "b_x", "b_y", "b_gvx", "b_gvy"]
+# one scene link: obstacle (1) or gap (0), its two edges' positions, ground velocities and
+# relative velocities (the estimator's, relative to the robot). Unknown velocity is 0.
+SCENE_FEATURES = ["is_obstacle", "a_x", "a_y", "a_gvx", "a_gvy", "b_x", "b_y", "b_gvx", "b_gvy",
+                  "a_rvx", "a_rvy", "b_rvx", "b_rvy"]
 EDGE_MATCH_RAYS = 3  # a candidate's point and a scene edge at most this many scan rays apart are the same
 
 INPUT_GROUPS = {
@@ -72,7 +74,7 @@ INPUT_GROUPS = {
     # path under 2 poses): the capped cost alone does not tell it from a large one
     "cost_infinite": ["cost_infinite"],
     # ground velocities of the candidate's points; ped_vel are DynamicGap's planning velocities
-    "gvel": ["left_gvx", "left_gvy", "right_gvx", "right_gvy", "edge_vel_known"],
+    "gvel": ["left_gvx", "left_gvy", "right_gvx", "right_gvy"],
 }
 DEFAULT_GROUPS = ["edges", "gvel", "robot_vel", "goal", "waypoint"]
 
@@ -113,16 +115,27 @@ def scene_links(edges, robot_vel):
     two per raw gap (right point, then left point): a gap link from each right point
     to its left point, an obstacle link from each left point to the next edge."""
     def state(i):
-        gv = ground_velocity(edges[i], robot_vel)
-        return edge_position(edges[i]) + (gv if gv is not None else [0.0, 0.0])
+        gv, rv = edge_frames(edges[i], robot_vel)
+        return edge_position(edges[i]) + gv + rv
 
     links = []
     for i, e in enumerate(edges):
         if i % 2 == 0 and 0 <= e["gap_neighbor"] < len(edges):
-            links.append([0.0] + state(i) + state(e["gap_neighbor"]))
+            links.append([0.0] + state(i)[:4] + state(e["gap_neighbor"])[:4] + state(i)[4:] + state(e["gap_neighbor"])[4:])
         elif i % 2 == 1 and 0 <= e["obstacle_neighbor"] < len(edges):
-            links.append([1.0] + state(i) + state(e["obstacle_neighbor"]))
+            links.append([1.0] + state(i)[:4] + state(e["obstacle_neighbor"])[:4] + state(i)[4:] + state(e["obstacle_neighbor"])[4:])
     return [[finite(x) for x in link] for link in links]
+
+
+def edge_frames(edge, robot_vel):
+    """(ground velocity, relative velocity) of a scene edge, each [vx, vy]; [0, 0] when unknown.
+    The dataset stores both (il_dataset.edge_motion); older records compute them here."""
+    if "ground_vel" in edge:
+        gv, rv = edge["ground_vel"], edge["rel_vel"]
+    else:
+        gv, rv = ground_velocity(edge, robot_vel), edge.get("model_vel")
+        rv = None if rv is None or not all(math.isfinite(v) for v in rv) else rv
+    return (gv or [0.0, 0.0]), (rv or [0.0, 0.0])
 
 
 def candidate_vector(c, edges=(), robot_vel=(0.0, 0.0, 0.0)):
@@ -133,13 +146,12 @@ def candidate_vector(c, edges=(), robot_vel=(0.0, 0.0, 0.0)):
         i = edge_at(edges, c.get(side + "_scan_idx"))
         if i is not None:
             gv[k] = ground_velocity(edges[i], robot_vel)
-    known = gv[0] is not None and gv[1] is not None
     v = (left + right + [math.hypot(left[0] - right[0], left[1] - right[1]),
                          math.cos(c["bearing"]), math.sin(c["bearing"])]
          + c["left_model"] + c["right_model"]
          + c.get("terminal_rbt", [0.0, 0.0])
          + [1.0 if c.get("dg_cost") is not None and math.isinf(c["dg_cost"]) else 0.0]
-         + (gv[0] or [0.0, 0.0]) + (gv[1] or [0.0, 0.0]) + [1.0 if known else 0.0])
+         + (gv[0] or [0.0, 0.0]) + (gv[1] or [0.0, 0.0]))
     return [finite(x) for x in v]
 
 
@@ -176,11 +188,13 @@ def selectable(c):
 def options_only(ex):
     """The example with only the operator's options as candidates; label and dg_pick
     follow. The operator's gap stays (shown is missing before schema 2)."""
+    # label -1 is STOP (the operator selected nothing): no gap to keep
     keep = [i for i, c in enumerate(ex["candidates"]) if selectable(c) or i == ex["label"]]
     if len(keep) == len(ex["candidates"]):
         return ex
     dg_pick = ex.get("dg_pick")
-    return dict(ex, candidates=[ex["candidates"][i] for i in keep], label=keep.index(ex["label"]),
+    label = -1 if ex["label"] < 0 else keep.index(ex["label"])
+    return dict(ex, candidates=[ex["candidates"][i] for i in keep], label=label,
                 dg_pick=dg_pick if dg_pick is None or dg_pick < 0
                 else keep.index(dg_pick) if dg_pick in keep else -1)
 
@@ -190,7 +204,8 @@ def featurize(ex):
     cands = ex["candidates"]
     mask = np.array([selectable(c) for c in cands])
     # the operator chose it, so it was selectable (shown is missing before schema 2)
-    mask[ex["label"]] = True
+    if ex["label"] >= 0:  # -1 is STOP
+        mask[ex["label"]] = True
     dg = [dg_terms(c, ex.get("local_waypoint")) for c in cands]
     edges = ex.get("edges", [])
     return {
@@ -223,7 +238,8 @@ def decision_weights(examples, switch_weight=1.0, disagree_weight=1.0):
     for ex in examples:
         w = 1.0
         key = (ex["session"], ex["episode"])
-        ident = gap_identity(ex["candidates"][ex["label"]])
+        # a STOP tick has no gap identity; it does not change the episode's last known gap
+        ident = gap_identity(ex["candidates"][ex["label"]]) if ex["label"] >= 0 else None
         if ident is not None:
             # against the last known gap of the episode
             if prev.get(key) is not None and prev[key] != ident:
@@ -235,33 +251,43 @@ def decision_weights(examples, switch_weight=1.0, disagree_weight=1.0):
     return weights
 
 
-def collate(items, weights=None):
-    """Pad a list of featurize() outputs to the largest candidate count."""
+def collate(items, weights=None, with_dg=True):
+    """Pad a list of featurize() outputs to the largest candidate count. The dg tensors are
+    included only with with_dg (DynamicGap's cost term); training and evaluation pass
+    with_dg=residual, so a model without the term is never given them. The label of a STOP
+    tick is the last column of the padded row, the one GapScorer puts STOP in."""
     b, n = len(items), max(len(it["mask"]) for it in items)
     # at least one (padded) scene token, so the attention has keys
     s = max([1] + [len(it.get("scene", ())) for it in items])
     cand = torch.zeros(b, n, len(CANDIDATE_FEATURES))
-    dg = torch.zeros(b, n, 2)
-    dg_avail = torch.zeros(b, n)
     mask = torch.zeros(b, n, dtype=torch.bool)
     scene = torch.zeros(b, s, len(SCENE_FEATURES))
     scene_mask = torch.zeros(b, s, dtype=torch.bool)
+    dg = torch.zeros(b, n, 2)
+    dg_avail = torch.zeros(b, n)
+    labels = []
     for i, it in enumerate(items):
         m = len(it["mask"])
         cand[i, :m] = torch.from_numpy(it["cand"])
-        dg[i, :m] = torch.from_numpy(it["dg"])
-        dg_avail[i, :m] = torch.from_numpy(it["dg_avail"])
         mask[i, :m] = torch.from_numpy(it["mask"])
+        if with_dg:
+            dg[i, :m] = torch.from_numpy(it["dg"])
+            dg_avail[i, :m] = torch.from_numpy(it["dg_avail"])
         k = len(it.get("scene", ()))
         if k:
             scene[i, :k] = torch.from_numpy(it["scene"])
             scene_mask[i, :k] = True
-    return {
-        "cand": cand, "dg": dg, "dg_avail": dg_avail, "mask": mask, "scene": scene, "scene_mask": scene_mask,
+        # STOP is the last column of the padded row (see GapScorer.forward)
+        labels.append(it["label"] if it["label"] >= 0 else n)
+    out = {
+        "cand": cand, "mask": mask, "scene": scene, "scene_mask": scene_mask,
         "ctx": torch.from_numpy(np.stack([it["ctx"] for it in items])),
-        "label": torch.tensor([it["label"] for it in items]),
+        "label": torch.tensor(labels),
         "weight": torch.ones(b) if weights is None else torch.tensor(weights, dtype=torch.float32),
     }
+    if with_dg:
+        out.update({"dg": dg, "dg_avail": dg_avail})
+    return out
 
 
 def normalizer(items):
@@ -349,11 +375,13 @@ class GapScorer(nn.Module):
     inputs: the feature names the network uses (default inputs_of(DEFAULT_GROUPS))."""
 
     def __init__(self, norm, hidden=64, network=True, residual=True, attention=True, heads=4, dropout=0.1,
-                 inputs=None, scene=False):
+                 inputs=None, scene=False, stop=False):
         super().__init__()
         assert network or residual
         self.network, self.residual, self.attention = network, residual, attention
         self.scene = scene and network
+        # STOP: one extra option, scored from the context (ego) encoding only
+        self.stop = stop and network
         self.inputs = list(inputs_of(DEFAULT_GROUPS) if inputs is None else inputs)
         for k, v in norm.items():
             self.register_buffer(k, torch.as_tensor(v, dtype=torch.float32))
@@ -375,13 +403,21 @@ class GapScorer(nn.Module):
             # start with no correction: the model starts as the linear model
             nn.init.zeros_(self.head[-1].weight)
             nn.init.zeros_(self.head[-1].bias)
+            if self.stop:
+                self.stop_head = mlp([hidden, hidden, 1], dropout)
+                nn.init.zeros_(self.stop_head[-1].weight)
+                nn.init.zeros_(self.stop_head[-1].bias)
 
-    def forward(self, cand, ctx, dg, dg_avail, mask, scene=None, scene_mask=None):
-        """cand [B,N,F], ctx [B,C], dg [B,N,2], dg_avail [B,N], mask [B,N] (bool),
+    def forward(self, cand, ctx, dg=None, dg_avail=None, mask=None, scene=None, scene_mask=None):
+        """cand [B,N,F], ctx [B,C], mask [B,N] (bool; the real candidates of each tick come
+        first). dg [B,N,2], dg_avail [B,N] are needed only with residual.
         scene [B,M,S] and scene_mask [B,M] (bool; used with scene=True).
-        Returns scores [B,N]; candidates outside the mask get MASKED_SCORE."""
+        Returns scores [B,N], or [B,N+1] with stop: the last column is STOP. Masked slots get MASKED_SCORE."""
         score = torch.zeros(mask.shape, device=mask.device)
+        stop_score = None
         if self.residual:
+            if dg is None:
+                raise ValueError("a residual model needs dg and dg_avail (collate(..., with_dg=True))")
             score = score - (dg * self.dg_weight).sum(-1) * dg_avail
         if self.network:
             # select, then normalise: a model trained on fewer features has shorter statistics
@@ -401,11 +437,18 @@ class GapScorer(nn.Module):
                 e = self.mix(e, mask)
             h = torch.cat([e, c[:, None, :].expand_as(e)], -1)
             score = score + self.head(h).squeeze(-1)
-        return score.masked_fill(~mask, MASKED_SCORE)
+            stop_score = self.stop_head(c).squeeze(-1) if self.stop else None
+        score = score.masked_fill(~mask, MASKED_SCORE)
+        if stop_score is None:
+            return score
+        # STOP is always the last column, after the padded candidates; the masked columns
+        # before it take no probability. Its position does not depend on the candidate mask.
+        return torch.cat([score, stop_score[:, None]], 1)
 
 
 def scores(model, batch):
-    return model(batch["cand"], batch["ctx"], batch["dg"], batch["dg_avail"], batch["mask"],
+    """Scores of the batch's options: the candidates, then STOP where the model has one."""
+    return model(batch["cand"], batch["ctx"], batch.get("dg"), batch.get("dg_avail"), batch["mask"],
                  batch.get("scene"), batch.get("scene_mask"))
 
 

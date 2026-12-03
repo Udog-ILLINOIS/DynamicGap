@@ -25,6 +25,8 @@ import il_model
 DEFAULTS = {
     # no term on DynamicGap's costs; the network reads the scene's edges instead
     "network": True, "residual": False, "attention": True, "scene": True,
+    # STOP: one more option, for ticks where the operator selected nothing
+    "stop": True,
     "groups": il_model.DEFAULT_GROUPS,
     "hidden": 64, "dropout": 0.1,
     "epochs": 300, "batch": 128, "lr": 1e-3, "weight_decay": 1e-4, "patience": 50,
@@ -86,7 +88,8 @@ def stickiness(examples, picks):
         return {"switch_rate": None, "blip_rate": None}
     switches = blips = steps = 0
     for seq in sequences(examples):
-        ids = [il_model.gap_identity(examples[i]["candidates"][picks[i]]) for i in seq]
+        # a STOP (pick -1) has no gap identity: it is a gap of its own, as a gap without one is
+        ids = [None if picks[i] < 0 else il_model.gap_identity(examples[i]["candidates"][picks[i]]) for i in seq]
         steps += max(len(ids) - 1, 0)
         switches += sum(not same(a, b) for a, b in zip(ids, ids[1:]))
         blips += sum(same(a, c) and not same(a, b) for a, b, c in zip(ids, ids[1:], ids[2:]))
@@ -98,14 +101,18 @@ def evaluate(model, examples, items):
     if not examples:
         return {}
     model.eval()
-    batch = il_model.collate(items)
+    batch = il_model.collate(items, with_dg=model.residual)
     with torch.no_grad():
         s = il_model.scores(model, batch)
         nll = torch.nn.functional.cross_entropy(s, batch["label"]).item()
+    # columns of the batch: the candidates, then STOP as the last column of the row
     picks = s.argmax(-1).tolist()
-    labels = [ex["label"] for ex in examples]
+    labels = batch["label"].tolist()
     switched = [w > 1 for w in il_model.decision_weights(examples, 1.0, 0.0)]
     hit = [p == l for p, l in zip(picks, labels)]
+    # per example: a candidate index, or -1 for STOP (a column past the example's own candidates)
+    picks_ex = [p if p < len(ex["candidates"]) else -1 for p, ex in zip(picks, examples)]
+    labels_ex = [ex["label"] for ex in examples]
     m = {
         "n": len(examples), "nll": nll, "top1": float(np.mean(hit)),
         "top1_at_switches": float(np.mean([h for h, sw in zip(hit, switched) if sw])) if any(switched) else None,
@@ -114,7 +121,7 @@ def evaluate(model, examples, items):
     dg = [ex.get("dg_pick") for ex in examples]
     if all(d is not None and d >= 0 for d in dg):
         m["dg_top1"] = float(np.mean([d == l for d, l in zip(dg, labels)]))
-    model_st, op_st = stickiness(examples, picks), stickiness(examples, labels)
+    model_st, op_st = stickiness(examples, picks_ex), stickiness(examples, labels_ex)
     m.update({"model_" + k: v for k, v in model_st.items()})
     m.update({"operator_" + k: v for k, v in op_st.items()})
     return m
@@ -123,7 +130,7 @@ def evaluate(model, examples, items):
 def build_model(cfg, norm):
     return il_model.GapScorer(norm, hidden=cfg["hidden"], network=cfg["network"], residual=cfg["residual"],
                               attention=cfg["attention"], dropout=cfg["dropout"],
-                              inputs=il_model.inputs_of(cfg["groups"]), scene=cfg["scene"])
+                              inputs=il_model.inputs_of(cfg["groups"]), scene=cfg["scene"], stop=cfg["stop"])
 
 
 def fmt(m, keys=("nll", "top1", "top1_at_switches", "model_switch_rate")):
@@ -176,7 +183,8 @@ def train(data_dir, cfg=None, out_dir=None, log=sys.stdout, log_every=1, data=No
         total = 0.0
         for start in range(0, len(order), cfg["batch"]):
             idx = order[start:start + cfg["batch"]]
-            batch = il_model.collate([items["train"][i] for i in idx], [weights[i] for i in idx])
+            batch = il_model.collate([items["train"][i] for i in idx], [weights[i] for i in idx],
+                                     with_dg=cfg["residual"])
             opt.zero_grad()
             loss = il_model.loss(model, batch)
             loss.backward()
@@ -243,7 +251,7 @@ def load(path):
 
 
 SCORER_FORMAT = "dynamic_gap_gap_scorer"
-SCORER_FORMAT_VERSION = 2  # 2: the scene (scene, scene_features, scene_* tensors)
+SCORER_FORMAT_VERSION = 3  # 3: relative velocities in the scene links, no edge_vel_known, the STOP head ("stop")
 
 
 def export_scorer(model, path):
@@ -261,6 +269,7 @@ def export_scorer(model, path):
         "inputs": model.inputs,
         "network": model.network, "residual": model.residual, "attention": model.attention,
         "scene": model.scene,
+        "stop": model.stop,
         # one head count for both attention blocks
         "heads": model.mix.heads if getattr(model, "mix", None) is not None
         else model.read_scene.heads if model.scene else 0,
@@ -299,7 +308,8 @@ def load_exported(path):
     hidden = state["cand_enc.0.weight"].shape[0] if cfg["network"] else DEFAULTS["hidden"]
     model = il_model.GapScorer(il_model.norm_of(state), hidden=hidden, network=cfg["network"],
                                residual=cfg["residual"], attention=cfg["attention"], heads=cfg["heads"] or 4,
-                               inputs=cfg["inputs"], scene=cfg.get("scene", False))
+                               inputs=cfg["inputs"], scene=cfg.get("scene", False),
+                               stop=cfg.get("stop", False))
     missing, unexpected = model.load_state_dict(state, strict=False)
     if unexpected or set(missing) - {"cand_idx", "ctx_idx"}:
         raise ValueError("export does not match the model: missing {}, unexpected {}".format(missing, unexpected))

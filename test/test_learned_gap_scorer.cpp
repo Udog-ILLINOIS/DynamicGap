@@ -143,12 +143,20 @@ namespace
                 EXPECT_EQ(c["mask"][i].as<bool>(), in.mask[i]) << cand;
             }
 
-            Eigen::VectorXf scores = scorer.score(in);
+            float stopScore = std::numeric_limits<float>::quiet_NaN();
+            Eigen::VectorXf scores = scorer.score(in, &stopScore);
             for (int i = 0; i < n; i++)
                 expectNear(c["scores"][i].as<double>(), scores(i), where + " score " + std::to_string(i));
+            // STOP: its score (null for a model without it) and whether it wins
+            if (c["stop_score"].IsNull())
+                EXPECT_TRUE(std::isnan(stopScore)) << where;
+            else
+                expectNear(c["stop_score"].as<double>(), stopScore, where + " stop score");
 
             Eigen::VectorXf chosenScores;
-            EXPECT_EQ(c["choice"].as<int>(), scorer.choose(sample, {}, chosenScores)) << where;
+            bool stop = false;
+            EXPECT_EQ(c["choice"].as<int>(), scorer.choose(sample, {}, chosenScores, &stop)) << where;
+            EXPECT_EQ(c["stop_chosen"].as<bool>(), stop) << where;
         }
         EXPECT_GT(caseIdx, 0);
     }
@@ -191,7 +199,7 @@ TEST(LearnedGapScorer, RefusesMissingOrForeignModels)
 
     // a model trained on other features is refused, not run
     const std::string model = FIXTURES + "/attention_model.json";
-    std::string renamed = writeModified(model, "\"edge_vel_known\"]", "\"edge_vel_knowm\"]");
+    std::string renamed = writeModified(model, "\"left_gvy\"", "\"left_gvq\"");
     error.clear();
     EXPECT_FALSE(scorer.load(renamed, error));
     EXPECT_NE(std::string::npos, error.find("feature")) << error;
@@ -325,6 +333,27 @@ TEST_F(LearnedPlannerTest, FollowsHighestScoreInfiniteCostIncluded)
                      chosen.getPathOdomFrame().poses.back().position.y);
     EXPECT_DOUBLE_EQ(trajs_[expected].getPathOdomFrame().poses.back().position.y,
                      PlannerTestAccess::currentTraj(planner_).getPathOdomFrame().poses.back().position.y);
+}
+
+TEST_F(LearnedPlannerTest, StopHoldsStill)
+{
+    // the always-stop fixture picks STOP on every sample: the planner stands still, follows nothing
+    ASSERT_TRUE(PlannerTestAccess::loadLearnedScorer(planner_, FIXTURES + "/always_stop_model.json"));
+
+    manual_gap_msgs::ManualGapSample sample = dynamic_gap::newManualSample();
+    Trajectory chosen;
+    int trajFlag = dynamic_gap::NONE;
+    int selected = select(sample, trajFlag, chosen);
+
+    Eigen::VectorXf scores;
+    bool stop = false;
+    PlannerTestAccess::learnedScorer(planner_).choose(sample, {}, scores, &stop);
+    ASSERT_TRUE(stop) << "the sample should make the STOP model stop";
+    EXPECT_EQ(-1, selected);
+    EXPECT_EQ(-1, sample.selected_idx);
+    EXPECT_EQ(sample.SOURCE_MODEL, sample.source);
+    EXPECT_EQ(dynamic_gap::NONE, trajFlag);
+    EXPECT_TRUE(chosen.getPathOdomFrame().poses.empty());
 }
 
 TEST_F(LearnedPlannerTest, NewChoiceStartsOneTrackedTrajectory)

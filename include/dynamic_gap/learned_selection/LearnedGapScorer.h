@@ -70,18 +70,23 @@ namespace dynamic_gap
 
             /**
             * \brief Runs the model on the candidates in the mask only; the others get the masked score
+            * \param stopScore the STOP option's score, when the model has one (output; NaN otherwise)
             */
-            Eigen::VectorXf score(const GapScorerInput & input) const;
+            Eigen::VectorXf score(const GapScorerInput & input, float * stopScore = nullptr) const;
 
             /**
-            * \brief Highest-scoring candidate that is selectable and allowed
+            * \brief The option with the highest score: a selectable candidate, or STOP
             * \param allowed extra restriction per candidate (empty: none)
             * \param scores scores of all candidates (output)
-            * \return position in sample.candidates, -1 if none or a score is not finite
+            * \param stop set to true when STOP has the highest score (the planner holds still); optional
+            * \param stopScore the STOP score (output); optional
+            * \return position in sample.candidates; -1 if STOP wins, if no candidate is usable,
+            *         or if a score is not finite
             */
             int choose(const manual_gap_msgs::ManualGapSample & sample,
                        const std::vector<bool> & allowed,
-                       Eigen::VectorXf & scores) const;
+                       Eigen::VectorXf & scores,
+                       bool * stop = nullptr, float * stopScore = nullptr) const;
 
         private:
             struct Linear
@@ -111,7 +116,7 @@ namespace dynamic_gap
             int edgeAt(const std::vector<manual_gap_msgs::ManualGapEdge> & edges, const int & scanIdx) const;
 
             bool loaded_ = false;
-            bool network_ = false, residual_ = false, attention_ = false, scene_ = false;
+            bool network_ = false, residual_ = false, attention_ = false, scene_ = false, stop_ = false;
             int heads_ = 0;
             int edgeMatchRays_ = 3;
             float terminalCostCap_ = 0.0f, clearanceCostCap_ = 0.0f, maskedScore_ = -1e9f;
@@ -119,7 +124,7 @@ namespace dynamic_gap
             std::vector<int> candIdx_, ctxIdx_; /**< columns the network uses */
             Eigen::VectorXf candMean_, candStd_, ctxMean_, ctxStd_;
             Eigen::Vector2f dgWeight_;
-            Mlp candEnc_, ctxEnc_, head_, ff_;
+            Mlp candEnc_, ctxEnc_, head_, ff_, stopHead_;
             LayerNorm norm1_, norm2_;
             Linear qkv_, out_;
             Eigen::VectorXf sceneMean_, sceneStd_;

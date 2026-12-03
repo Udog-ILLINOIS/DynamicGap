@@ -133,17 +133,24 @@ def expected(model, sample):
     ex = as_example(sample)
     if not ex["candidates"]:
         ctx = [il_model.finite(x) for x in ex["robot_vel"] + ex["goal"] + ex["local_waypoint"]]
-        return {"cand": [], "ctx": ctx, "dg": [], "dg_avail": [], "mask": [], "scores": [], "choice": -1}
+        return {"cand": [], "ctx": ctx, "dg": [], "dg_avail": [], "mask": [], "scores": [],
+                "stop_score": None, "choice": -1, "stop_chosen": False}
     item = il_model.featurize(ex)
     # at run time nothing is forced selectable (featurize makes the label so)
     item["mask"] = np.array([il_model.selectable(c) for c in as_example(sample)["candidates"]])
     with torch.no_grad():
-        scores = il_model.scores(model, il_model.collate([item]))[0].tolist()
-    # the planner's choice: any option, infinite DynamicGap cost included
-    choice = max((i for i, m in enumerate(item["mask"]) if m), key=lambda i: scores[i], default=-1)
+        all_scores = il_model.scores(model, il_model.collate([item]))[0].tolist()
+    n = len(item["mask"])
+    # with STOP the last column is STOP; the candidate scores are the first n
+    scores, stop_score = all_scores[:n], (all_scores[n] if model.stop else None)
+    options = [i for i, m in enumerate(item["mask"]) if m]
+    best = max(options, key=lambda i: scores[i], default=-1)
+    # the planner's choice: a gap, or STOP (-1 for the planner) when STOP scores strictly higher
+    stop_chosen = bool(model.stop and best >= 0 and stop_score > scores[best])
+    choice = -1 if stop_chosen else best
     return {"cand": item["cand"].tolist(), "ctx": item["ctx"].tolist(), "dg": item["dg"].tolist(),
             "dg_avail": item["dg_avail"].tolist(), "mask": item["mask"].tolist(),
-            "scores": scores, "choice": choice}
+            "scores": scores, "stop_score": stop_score, "choice": choice, "stop_chosen": stop_chosen}
 
 
 def write_fixture(out_dir, name, model, samples):
@@ -195,6 +202,14 @@ def main():
         return
     every = il_model.inputs_of(list(il_model.INPUT_GROUPS))
     write_fixture(args.out, "attention", random_model(1, hidden=8, heads=2, inputs=every, scene=True), samples)
+    # the same network with the STOP option (the planner tests use the one without, so their choices are gaps)
+    write_fixture(args.out, "attention_stop",
+                  random_model(3, hidden=8, heads=2, inputs=every, scene=True, stop=True), samples)
+    # the same, with the STOP bias raised: STOP wins every tick (the planner test holds still on it)
+    always = random_model(4, hidden=8, heads=2, inputs=every, scene=True, stop=True)
+    with torch.no_grad():
+        always.stop_head[-1].bias.fill_(100.0)
+    write_fixture(args.out, "always_stop", always, samples)
     write_fixture(args.out, "no_attention_subset",
                   random_model(2, hidden=6, heads=3, attention=False, residual=False, scene=True,
                                inputs=il_model.inputs_of(["gvel", "goal", "terminal", "edges"])), samples)
