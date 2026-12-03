@@ -27,6 +27,8 @@ DEFAULTS = {
     "network": True, "residual": False, "attention": True, "scene": True,
     # STOP: one more option, for ticks where the operator selected nothing
     "stop": True,
+    # the ego vector reads the scene before the stand-still score (planned change; off by default)
+    "stop_reads_scene": False,
     "groups": il_model.DEFAULT_GROUPS,
     "hidden": 64, "dropout": 0.1,
     "epochs": 300, "batch": 128, "lr": 1e-3, "weight_decay": 1e-4, "patience": 50,
@@ -130,7 +132,8 @@ def evaluate(model, examples, items):
 def build_model(cfg, norm):
     return il_model.GapScorer(norm, hidden=cfg["hidden"], network=cfg["network"], residual=cfg["residual"],
                               attention=cfg["attention"], dropout=cfg["dropout"],
-                              inputs=il_model.inputs_of(cfg["groups"]), scene=cfg["scene"], stop=cfg["stop"])
+                              inputs=il_model.inputs_of(cfg["groups"]), scene=cfg["scene"], stop=cfg["stop"],
+                              stop_reads_scene=cfg["stop_reads_scene"])
 
 
 def fmt(m, keys=("nll", "top1", "top1_at_switches", "model_switch_rate")):
@@ -222,7 +225,8 @@ def train(data_dir, cfg=None, out_dir=None, log=sys.stdout, log_every=1, data=No
         fmt(best["val"], ("model_switch_rate", "model_blip_rate"))), file=log, flush=True)
     if out_dir:
         save(model, result, history, out_dir, data_dir)
-        export_scorer(model, os.path.join(out_dir, "gap_scorer.json"))
+        if not model.stop_reads_scene:  # the planner's scorer cannot run that model yet
+            export_scorer(model, os.path.join(out_dir, "gap_scorer.json"))
     return model, result
 
 
@@ -259,6 +263,9 @@ def export_scorer(model, path):
     with the feature lists, flags, caps and every tensor (row-major). The
     planner checks the feature lists against its own and refuses a mismatch."""
     model = model.eval()
+    if getattr(model, "stop_reads_scene", False):
+        # the C++ scorer scores stand still from the ego vector alone; exporting this model would be wrong
+        raise ValueError("the planner's scorer does not read the scene for stand still yet: not exported")
     cfg = {
         "format": SCORER_FORMAT, "version": SCORER_FORMAT_VERSION,
         # the features the model was trained on (older models: a leading part of the list)

@@ -35,6 +35,8 @@ def main():
                         help="floor on the terminal-cost weight, kept through training (default: none)")
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--onnx", action="store_true")
+    parser.add_argument("--stop-reads-scene", action="store_true",
+                        help="the ego vector reads the scene before the stand-still score (not exportable yet)")
     args = parser.parse_args()
     if os.path.exists(args.out) and os.listdir(args.out):
         sys.exit("output folder {} is not empty".format(args.out))
@@ -44,7 +46,8 @@ def main():
     if unknown:
         parser.error("unknown input groups: {}".format(", ".join(sorted(unknown))))
     cfg = {"network": not args.linear, "residual": args.linear or args.residual,
-           "attention": not args.no_attention, "scene": not args.no_scene, "groups": groups}
+           "attention": not args.no_attention, "scene": not args.no_scene, "groups": groups,
+           "stop_reads_scene": args.stop_reads_scene}
     cfg.update({k: getattr(args, k) for k in ("hidden", "epochs", "batch", "patience", "seed", "dropout", "lr",
                                               "weight_decay", "switch_weight", "disagree_weight",
                                               "terminal_weight_init", "terminal_weight_min")})

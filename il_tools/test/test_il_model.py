@@ -457,5 +457,47 @@ class TrainTest(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class StandStillSceneTest(unittest.TestCase):
+    """The ego vector reads the scene before the stand-still score (stop_reads_scene)."""
+
+    def setUp(self):
+        rng = random.Random(3)
+        self.examples = [il_model.options_only(with_scene(rng, example(rng, n=4, label=i % 3))) for i in range(4)]
+        self.items = [il_model.featurize(e) for e in self.examples]
+        self.norm = il_model.normalizer(self.items)
+
+    def model(self, reads):
+        torch.manual_seed(0)
+        m = il_model.GapScorer(self.norm, hidden=8, network=True, residual=False, attention=True, dropout=0.0,
+                               scene=True, stop=True, stop_reads_scene=reads)
+        with torch.no_grad():  # random weights, so the stand-still score is not zero at start
+            for p in m.parameters():
+                p.normal_(0.0, 0.5)
+        return m.eval()
+
+    @staticmethod
+    def stand_still(m, items):
+        return il_model.scores(m, il_model.collate(items, with_dg=False))[:, -1]
+
+    def test_shares_weights_no_new_parameters(self):
+        self.assertEqual(sorted(self.model(False).state_dict()), sorted(self.model(True).state_dict()))
+
+    def test_scene_matters_only_when_read(self):
+        moved = [dict(it, scene=it["scene"] + 0.5) for it in self.items]
+        off, on = self.model(False), self.model(True)
+        self.assertTrue(torch.allclose(self.stand_still(off, self.items), self.stand_still(off, moved)))
+        self.assertFalse(torch.allclose(self.stand_still(on, self.items), self.stand_still(on, moved)))
+
+    def test_padding_does_not_change_stand_still(self):
+        m = self.model(True)
+        alone = il_model.scores(m, il_model.collate(self.items[:1]))[0, -1]
+        padded = il_model.scores(m, il_model.collate(self.items))[0, -1]
+        self.assertTrue(torch.allclose(alone, padded, atol=1e-5))
+
+    def test_export_refuses_scene_reading_stand_still(self):
+        with self.assertRaises(ValueError):
+            il_train.export_scorer(self.model(True), os.path.join(tempfile.mkdtemp(), "gap_scorer.json"))
+
+
 if __name__ == "__main__":
     unittest.main()

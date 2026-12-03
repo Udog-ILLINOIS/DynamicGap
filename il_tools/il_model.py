@@ -375,13 +375,16 @@ class GapScorer(nn.Module):
     inputs: the feature names the network uses (default inputs_of(DEFAULT_GROUPS))."""
 
     def __init__(self, norm, hidden=64, network=True, residual=True, attention=True, heads=4, dropout=0.1,
-                 inputs=None, scene=False, stop=False):
+                 inputs=None, scene=False, stop=False, stop_reads_scene=False):
         super().__init__()
         assert network or residual
         self.network, self.residual, self.attention = network, residual, attention
         self.scene = scene and network
         # STOP: one extra option, scored from the context (ego) encoding only
         self.stop = stop and network
+        # the ego vector reads the scene through the candidates' cross-attention block (same weights,
+        # so no new parameters) before the stand-still score. Off by default.
+        self.stop_reads_scene = bool(stop_reads_scene) and self.stop and self.scene
         self.inputs = list(inputs_of(DEFAULT_GROUPS) if inputs is None else inputs)
         for k, v in norm.items():
             self.register_buffer(k, torch.as_tensor(v, dtype=torch.float32))
@@ -415,6 +418,7 @@ class GapScorer(nn.Module):
         Returns scores [B,N], or [B,N+1] with stop: the last column is STOP. Masked slots get MASKED_SCORE."""
         score = torch.zeros(mask.shape, device=mask.device)
         stop_score = None
+        scene_vecs = None
         if self.residual:
             if dg is None:
                 raise ValueError("a residual model needs dg and dg_avail (collate(..., with_dg=True))")
@@ -431,13 +435,21 @@ class GapScorer(nn.Module):
             if self.scene:
                 # each candidate reads the scene
                 s = self.scene_enc((scene - self.scene_mean) / self.scene_std)
+                scene_vecs = s
                 e = self.read_scene(e, s, scene_mask)
             if self.mix is not None:
                 # then the candidates see each other
                 e = self.mix(e, mask)
             h = torch.cat([e, c[:, None, :].expand_as(e)], -1)
             score = score + self.head(h).squeeze(-1)
-            stop_score = self.stop_head(c).squeeze(-1) if self.stop else None
+            if not self.stop:
+                stop_score = None
+            elif self.stop_reads_scene:
+                # ego vector as one query over the scene links (padding masked), then the stand-still head
+                ego = self.read_scene(c[:, None, :], scene_vecs, scene_mask)
+                stop_score = self.stop_head(ego[:, 0, :]).squeeze(-1)
+            else:
+                stop_score = self.stop_head(c).squeeze(-1)
         score = score.masked_fill(~mask, MASKED_SCORE)
         if stop_score is None:
             return score
