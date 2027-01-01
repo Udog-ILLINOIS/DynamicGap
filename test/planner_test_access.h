@@ -28,6 +28,7 @@ namespace dynamic_gap
             static tf2_ros::Buffer & tfBuffer(Planner & planner) { return planner.tfBuffer_; }
 
             static boost::shared_ptr<sensor_msgs::LaserScan const> scan(Planner & planner) { return planner.scan_; }
+            static boost::shared_ptr<sensor_msgs::LaserScan const> vizScan(Planner & planner) { return planner.vizScan_; }
             static void laserScanCB(Planner & planner, boost::shared_ptr<sensor_msgs::LaserScan> scan) { planner.laserScanCB(scan); }
 
             static void pedOdomCB(Planner & planner, const pedsim_msgs::AgentStatesConstPtr & msg) { planner.pedOdomCB(msg); }

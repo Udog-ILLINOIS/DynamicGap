@@ -743,6 +743,7 @@ namespace dynamic_gap
 
             // Scans
             boost::shared_ptr<sensor_msgs::LaserScan const> scan_; /**< Current laser scan */
+            boost::shared_ptr<sensor_msgs::LaserScan const> vizScan_; /**< Latest laser scan, also while in collision (display only) */
 
             // geometry_msgs::Twist mpcTwist_; /**< Command velocity output for MPC */
 

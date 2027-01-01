@@ -11,3 +11,6 @@ The model is given the scan, robot velocity, goal and candidate gaps (plan decis
 
 ## Decision
 Not changed in this pass. The RViz config used is saved with every session (`view.rviz`, issue 07), so it is known per session what the operator saw. Cutting the RViz view down to the model's inputs is part of writing the collection protocol (plan 1.8).
+
+## Update
+With the ROS parameter `/viz_visible_peds_only` set to true before the planner starts (default false), `/rto/pedestrian_histories` holds only what the laser scan sees: nobody out of range or hidden, and only the visible side of a partly hidden pedestrian. The pedsim displays are not filtered and stay off in `arena.rviz`.
