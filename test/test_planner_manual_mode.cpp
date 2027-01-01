@@ -107,6 +107,12 @@ TEST_F(PlannerCallbackTest, CollidingScanDoesNotReplaceScan)
 
     EXPECT_TRUE(PlannerTestAccess::colliding(planner_));
     EXPECT_FALSE(PlannerTestAccess::scan(planner_));
+
+    // the display still follows it, until a reset moves the robot elsewhere
+    EXPECT_EQ(scan, PlannerTestAccess::vizScan(planner_));
+    std_msgs::Int16::Ptr reset(new std_msgs::Int16());
+    PlannerTestAccess::scenarioResetCB(planner_, reset);
+    EXPECT_FALSE(PlannerTestAccess::vizScan(planner_));
 }
 
 // Issue 25: ground-truth agent maps are rebuilt per message and cleared on reset

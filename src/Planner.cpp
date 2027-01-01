@@ -350,6 +350,7 @@ namespace dynamic_gap
         /////////////////////////////////////
 
         gapDetector_->preprocessScan(scan);
+        vizScan_ = scan;
 
         float minScanDist = *std::min_element(scan->ranges.begin(), scan->ranges.end());
 
@@ -719,10 +720,10 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
             boost::mutex::scoped_lock gapset(gapMutex_);
             currentTrueAgentPoses_ = currentTrueAgentPoses;
             currentTrueAgentVels_ = currentTrueAgentVels;
-            latestScan = scan_; // laserScanCB replaces scan_ under the same lock
+            latestScan = vizScan_;
         }
 
-        // display only: with /viz_visible_peds_only, pedestrians the scan does not see are not drawn
+        // display only: with /viz_visible_peds_only, only what the scan sees of the pedestrians is drawn
         agentVisualizer_->drawPedestrianHistories(currentTrueAgentPoses, currentTrueAgentVels, cfg_.robot_frame_id, latestScan);
     }
 
@@ -735,6 +736,7 @@ void Planner::jointPoseAccCB(const nav_msgs::Odometry::ConstPtr & rbtOdomMsg,
             boost::mutex::scoped_lock gapset(gapMutex_);
             currentTrueAgentPoses_.clear();
             currentTrueAgentVels_.clear();
+            vizScan_.reset(); // taken where the robot was before the reset
 
             if (externalSelectionMode())
             {

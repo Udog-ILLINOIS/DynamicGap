@@ -33,13 +33,23 @@ class ArenaRvizTest(unittest.TestCase):
         tool = [t for t in self.config["Tools"] if t["Class"] == "rviz_plugins/ContinuousGapSelectionTool"][0]
         self.assertEqual(tool["Topic Prefix"], "/rto/")
 
-    def test_candidate_markers_topic(self):
-        def displays(items):
-            for item in items:
-                yield item
-                yield from displays(item.get("Displays", []))
+    def displays(self, items=None, shown=True):
+        """(display, shown) of every display; one is shown if it and the groups around it are enabled."""
+        for item in self.config["Displays"] if items is None else items:
+            on = shown and item.get("Enabled", True)
+            yield item, on
+            yield from self.displays(item.get("Displays", []), on)
 
-        topics = [d.get("Marker Topic") for d in displays(self.config["Displays"]) if d.get("Class") == "rviz/MarkerArray"]
+    def test_no_unfiltered_pedestrians_shown(self):
+        """/viz_visible_peds_only filters /rto/pedestrian_histories; pedsim's own displays show everybody."""
+        everybody = ("/pedsim_visualizer/tracked_persons", "/pedsim_visualizer/tracked_groups",
+                     "/pedsim_visualizer/forces", "/pedsim_visualizer/waypoints")
+        for display, on in self.displays():
+            if display.get("Topic", display.get("Marker Topic")) in everybody:
+                self.assertFalse(on, display["Name"])
+
+    def test_candidate_markers_topic(self):
+        topics = [d.get("Marker Topic") for d, _ in self.displays() if d.get("Class") == "rviz/MarkerArray"]
         self.assertIn("/rto/manual_candidate_markers", topics)
         self.assertNotIn("/manual_candidate_markers", topics)
 

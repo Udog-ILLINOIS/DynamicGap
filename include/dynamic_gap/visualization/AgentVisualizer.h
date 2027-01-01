@@ -24,13 +24,21 @@ namespace dynamic_gap
             * \brief Draw pedestrian histories
             * \param currentTrueAgentPoses set of current true agent poses
             * \param currentTrueAgentVels set of current true agent velocities
-            * \param scan latest laser scan (robot frame); with /viz_visible_peds_only set, only
-            *        pedestrians it sees are drawn (null: all are drawn)
+            * \param scan latest laser scan (robot frame); with /viz_visible_peds_only set, only the
+            *        parts of pedestrians it sees are drawn (null: nobody is drawn)
             */
             void drawPedestrianHistories(const std::map<std::string, geometry_msgs::Pose> & currentTrueAgentPoses,
                                          const std::map<std::string, geometry_msgs::Vector3Stamped> & currentTrueAgentVels,
                                          const std::string & robot_frame,
                                          const boost::shared_ptr<sensor_msgs::LaserScan const> & scan = nullptr);
+
+            /**
+            * \brief The markers drawPedestrianHistories publishes
+            */
+            visualization_msgs::MarkerArray pedestrianHistoryMarkers(const std::map<std::string, geometry_msgs::Pose> & currentTrueAgentPoses,
+                                                                     const std::map<std::string, geometry_msgs::Vector3Stamped> & currentTrueAgentVels,
+                                                                     const std::string & robot_frame,
+                                                                     const boost::shared_ptr<sensor_msgs::LaserScan const> & scan = nullptr) const;
 
             void drawEgoRobot(const geometry_msgs::PoseStamped & poseStamped);
 
@@ -44,7 +52,7 @@ namespace dynamic_gap
 
             ros::Publisher egoRobotMarkerPublisher; /**< Publisher for ego robot */
 
-            bool visiblePedsOnly_ = false; /**< draw only pedestrians the scan sees (param /viz_visible_peds_only) */
+            bool visiblePedsOnly_ = false; /**< draw only what the scan sees of pedestrians (param /viz_visible_peds_only) */
 
     };
 }
